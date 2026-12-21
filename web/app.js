@@ -26,9 +26,15 @@ How it works:
   admin): PUT /sessions/{id}/sharing. While it is off, the developer's traces of the session
   show which steps ran but no text (app/tracing.py).
 - Recording uses the browser's MediaRecorder: click the button (or press Space) to start, and
-  again to stop and send the audio to POST /sessions/{id}/turn (it also stops by itself after
+  again to stop and send the answer to POST /sessions/{id}/turn (it also stops by itself after
   MAX_RECORDING_SECONDS, 3 minutes by default, read from GET /usage). The reply holds what was heard, the next question, its audio (base64) and how
   long each step took.
+- Live transcription (when GET /usage says live_transcription): while you speak, openLive()
+  keeps a WebSocket open to /sessions/{id}/listen and sends the recording in 250 ms pieces; the
+  words heard so far appear in your bubble (the part still being guessed in a lighter color).
+  When you stop, the page asks for the whole answer ("stop" -> "done") and sends that text to
+  /turn as `transcript`, so the server doesn't transcribe it again. If the socket fails or says
+  "error", nothing is lost: the recording is sent instead, as before.
 - Typed answers (Voice switched off) go to POST /sessions/{id}/resume, like the terminal CLI.
 - The transcript is grouped by question; "Based on N documents" folds open to show which of
   your documents the interviewer drew on.
@@ -75,6 +81,7 @@ const state = {
   autoStop: null,
   audio: null,      // the interviewer audio currently playing
   storedCv: [],     // [{id, source, chars, chunks}] from GET /documents/cv
+  live: null,       // the live transcription of the answer being recorded (openLive)
   isAdmin: false,   // an admin's sessions are always traced in full: no "Share" checkbox
 };
 
@@ -892,6 +899,60 @@ $("revise").addEventListener("click", () => {
 // An answer is sent by itself after MAX_RECORDING_SECONDS (from GET /usage; 3 minutes by
 // default), because speech-to-text is billed per second of audio.
 let maxRecordingMs = 3 * 60 * 1000;
+// From GET /usage too: show your words while you speak; send the audio even with live text
+// (only when the server keeps recordings, SAVE_AUDIO).
+let liveOn = true, saveAudio = false;
+
+// Live transcription of one answer: a WebSocket to /sessions/{id}/listen. Returns
+// {send(blob), stop(), close(), result}: result is a promise of the whole answer's text, or null
+// if the live transcription failed (then the recording is sent instead).
+function openLive(sessionId) {
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${scheme}://${location.host}/sessions/${sessionId}/listen`);
+  let finish;
+  const result = new Promise((resolve) => (finish = resolve)); // resolving twice changes nothing
+  const waiting = []; // pieces recorded while the socket was still opening, sent in order
+  let stopAsked = false;
+  const sendStop = () => ws.send(JSON.stringify({ type: "stop" }));
+  ws.onopen = () => {
+    waiting.splice(0).forEach((piece) => ws.send(piece));
+    if (stopAsked) sendStop();
+  };
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type === "text") showLiveText(m.final, m.interim);
+    else if (m.type === "done") finish(m.text);
+    else if (m.type === "error") { console.warn("Live transcription failed:", m.detail); finish(null); }
+  };
+  ws.onerror = () => finish(null);
+  ws.onclose = () => finish(null);
+  return {
+    result,
+    send(piece) {
+      if (ws.readyState === WebSocket.OPEN) ws.send(piece);
+      else if (ws.readyState === WebSocket.CONNECTING) waiting.push(piece);
+    },
+    stop() {
+      if (ws.readyState === WebSocket.OPEN) sendStop();
+      else if (ws.readyState === WebSocket.CONNECTING) stopAsked = true;
+      else finish(null);
+    },
+    close() { try { ws.close(); } catch (_) {} },
+  };
+}
+
+// Your words so far, in the "You" bubble: what is settled, then the latest guess, lighter.
+function showLiveText(final, interim) {
+  // while recording: the "You ..." bubble; after "Stop and send": the same bubble, kept as #live-answer
+  const bubble = [$("pending-bubble"), $("live-answer")].find((b) => b && b.classList.contains("candidate"));
+  if (!bubble) return;
+  const text = el("p", { class: "live-text" }, final, interim ? el("span", { class: "interim" }, (final ? " " : "") + interim) : "");
+  const old = bubble.querySelector(".live-text, .dots");
+  if (old) old.replaceWith(text);
+  bubble.scrollIntoView({ block: "nearest" });
+}
+
+const withTimeout = (promise, ms) => Promise.race([promise, new Promise((r) => setTimeout(() => r(null), ms))]);
 
 async function startRecording() {
   if (state.recorder || state.starting || $("talk").disabled) return;
@@ -901,10 +962,17 @@ async function startRecording() {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     state.chunks = [];
+    state.live = liveOn ? openLive(state.sessionId) : null;
     state.recorder = new MediaRecorder(stream);
-    state.recorder.ondataavailable = (e) => e.data.size && state.chunks.push(e.data);
+    state.recorder.ondataavailable = (e) => {
+      if (!e.data.size) return;
+      state.chunks.push(e.data); // the whole recording, in case live transcription fails
+      state.live?.send(e.data);
+    };
     state.recorder.onstop = () => stream.getTracks().forEach((t) => t.stop());
-    state.recorder.start();
+    // With live transcription, a piece of audio every 250 ms; else one piece at the end.
+    if (state.live) state.recorder.start(250);
+    else state.recorder.start();
     state.recordStart = Date.now();
     state.autoStop = setTimeout(stopRecording, maxRecordingMs);
     $("talk").classList.add("recording");
@@ -922,6 +990,8 @@ async function startRecording() {
     state.recTick = setInterval(tick, 250);
   } catch (err) {
     state.recorder = null;
+    state.live?.close();
+    state.live = null;
     showError(`Microphone unavailable: ${err.message}. Allow the microphone for localhost, or switch voice off.`);
   } finally {
     state.starting = false;
@@ -931,22 +1001,52 @@ async function startRecording() {
 function stopRecording() {
   const recorder = state.recorder;
   if (!recorder) return;
+  const live = state.live;
   state.recorder = null;
+  state.live = null;
   clearTimeout(state.autoStop);
   clearInterval(state.recTick);
   $("rec-timer").hidden = true;
-  hidePending();
   $("talk").classList.remove("recording");
   $("talk-label").textContent = "Start answering";
+  // Your bubble stays while the interviewer thinks if it already shows your words.
+  const bubble = $("pending-bubble");
+  if (bubble?.querySelector(".live-text")) { bubble.id = "live-answer"; bubble.classList.remove("pending"); }
+  else hidePending();
 
+  // "stop" fires after the last piece of audio was handed over, so the live transcription has it all.
   recorder.addEventListener("stop", () => {
-    if (Date.now() - state.recordStart < 400) return showError("That was too short. Start, give your answer, then stop.");
+    if (Date.now() - state.recordStart < 400) {
+      live?.close();
+      $("live-answer")?.remove();
+      return showError("That was too short. Start, give your answer, then stop.");
+    }
+    live?.stop();
     const blob = new Blob(state.chunks, { type: recorder.mimeType });
-    const form = new FormData();
-    form.append("audio", blob, `answer.${recorder.mimeType.includes("ogg") ? "ogg" : recorder.mimeType.includes("mp4") ? "mp4" : "webm"}`);
+    const name = `answer.${recorder.mimeType.includes("ogg") ? "ogg" : recorder.mimeType.includes("mp4") ? "mp4" : "webm"}`;
     showPending("interviewer");
-    run("Listening and thinking...", async () => {
-      const reply = await api("POST", `/sessions/${state.sessionId}/turn`, form, true);
+    run(live ? "Thinking..." : "Listening and thinking...", async () => {
+      // The live text when it worked (the last words arrive within a second of "stop"), else the recording.
+      let heard;
+      try {
+        heard = live ? await withTimeout(live.result, 8000) : null;
+      } finally {
+        live?.close();
+      }
+      const form = new FormData();
+      if (heard && heard.trim()) {
+        form.append("transcript", heard);
+        if (saveAudio) form.append("audio", blob, name);
+      } else {
+        form.append("audio", blob, name);
+      }
+      let reply;
+      try {
+        reply = await api("POST", `/sessions/${state.sessionId}/turn`, form, true);
+      } catch (err) {
+        $("live-answer")?.remove(); // not sent: don't leave it looking like an answer
+        throw err;
+      }
       render(reply);
       showTimings(reply.timings_ms);
       if (reply.audio) playBase64(reply.audio);
@@ -1470,6 +1570,8 @@ async function loadUsage() {
   try {
     const u = await api("GET", "/usage");
     maxRecordingMs = u.limits.max_recording_seconds * 1000;
+    liveOn = u.limits.live_transcription !== false;
+    saveAudio = Boolean(u.limits.save_audio);
     const box = $("spend");
     const month = u.budget && u.budget.budgets.find((b) => b.name === "month");
     if (month) { // admin: everyone's spend against the month's budget

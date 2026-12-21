@@ -347,7 +347,8 @@ Decided 2026-11-24: **EC2 t4g.micro in `eu-west-1` (Ireland)**, everything in Te
 **Later options:** ECS Fargate + RDS + ALB (managed database and containers, about $45-60 a month); CloudWatch logs and alarms.
 
 ### Phase 6: Improvements (order to decide)
-- [ ] Streaming over WebSocket, sentence-by-sentence text-to-speech
+- [x] Live transcription (2026-12-21): your words appear while you speak. The page streams the recording over a WebSocket (`/sessions/{id}/listen`) to Deepgram's streaming API (`app/voice/stt_live.py`), shows the final and interim words, then sends the text to `/turn` (`transcript`), skipping the second transcription; the recording is sent instead if anything fails. `LIVE_TRANSCRIPTION`, priced as `nova-3-streaming`.
+- [ ] Sentence-by-sentence text-to-speech (the interviewer's reply streamed as it is written)
 - [ ] Live turn detection and interrupting the agent mid-sentence
 - [ ] Session history and progress view
 - [ ] Interviewer personas

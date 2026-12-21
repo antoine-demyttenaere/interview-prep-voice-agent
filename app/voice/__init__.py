@@ -1,6 +1,7 @@
 """Voice layer: turns your speech into text, and the interviewer's text into speech.
 
 - stt.py: speech-to-text (STT). Interface SpeechToText + the Deepgram implementation.
+- stt_live.py: live speech-to-text, while you speak. Interface LiveTranscriber + Deepgram streaming.
 - tts.py: text-to-speech (TTS). Interface TextToSpeech + the ElevenLabs implementation.
 
 Why interfaces: the rest of the app only calls get_stt().transcribe(...) and

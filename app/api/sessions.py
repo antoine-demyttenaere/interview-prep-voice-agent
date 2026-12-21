@@ -7,7 +7,8 @@
 - POST /sessions/{id}/resume      sends your reply to the pause: a brief decision or an answer
 - POST /sessions/{id}/retry       re-runs a step that failed (e.g. a Claude error)
 - POST /sessions/{id}/end         ends the interview early: feedback on the answers given so far
-- POST /sessions/{id}/turn        voice: your recorded answer in, the next question as audio out
+- POST /sessions/{id}/turn        voice: your answer in (the recording, or its live transcript), the next question as audio out
+- WS   /sessions/{id}/listen      voice: live transcription, your words sent back while you speak
 - POST /sessions/{id}/speak       voice: the current question as audio (first question, replay)
 - PUT  /sessions/{id}/sharing     share (or not) this session's full traces with the developer
 
@@ -42,20 +43,24 @@ number of questions) reuses it at once instead of asking Claude for a new one. P
 /interviews/{id} (company, role, documents changed) clears it.
 
 A voice turn is three steps: speech-to-text (Deepgram) -> the graph (same as a typed answer)
--> text-to-speech (ElevenLabs) for the next question. It returns the view plus what was heard,
+-> text-to-speech (ElevenLabs) for the next question. With live transcription the page already
+has the text (from /listen, a WebSocket relayed to Deepgram's streaming API) and sends it as
+`transcript`, so the first step is skipped. It returns the view plus what was heard,
 the audio (base64 text inside the JSON) and the time each step took. The whole turn is one
 LangSmith trace ("voice_turn"); the audio bytes are left out of the trace, only their size is kept.
 """
 
+import asyncio
 import base64
 import hashlib
+import json
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, WebSocket
 from fastapi.responses import Response
 from langgraph.types import Command
 from langsmith import traceable
@@ -64,6 +69,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session as DB
 
 from app.auth.deps import current_user
+from app.auth.origin import same_origin
 from app.auth.ownership import owned_interview, owned_session
 from app.config import get_settings
 from app.costs import usage
@@ -76,11 +82,15 @@ from app.llm import LLMError
 from app import tracing
 from app.voice import SpeechError
 from app.voice.stt import get_stt
+from app.voice.stt_live import get_live_stt
 from app.voice.tts import get_tts
 
 router = APIRouter(tags=["sessions"])
 
 AUDIO_DIR = Path(__file__).resolve().parents[2] / "evals" / "audio"
+MAX_TRANSCRIPT_CHARS = 20_000  # far more than 3 minutes of speech
+LIVE_GRACE_SECONDS = 15  # on top of MAX_RECORDING_SECONDS, before the server stops listening
+POLICY_VIOLATION = 1008  # WebSocket close code: "refused" (not allowed, not logged in, wrong state)
 
 
 class SessionIn(BaseModel):
@@ -389,24 +399,30 @@ def _save_recording(session: Session, q_index: int, audio: bytes, mime_type: str
     name="voice_turn",
     process_inputs=lambda i: {
         "session_id": str(i["session"].id),
-        "bytes": len(i["audio"]),
+        "bytes": len(i["audio"] or b""),
         "mime_type": i["mime_type"],
+        "live_transcript": i["live_text"] is not None,
     },
     process_outputs=lambda o: {k: v for k, v in o.items() if k != "audio"},
 )
-def _voice_turn(graph, session: Session, audio: bytes, mime_type: str, db: DB) -> dict:
+def _voice_turn(graph, session: Session, audio: bytes | None, mime_type: str, db: DB,
+                live_text: str | None = None) -> dict:
     timings: dict[str, int] = {}
     start = perf_counter()
     language = _language(graph, session)
     pending = _waiting_answer(graph, session)
-    if get_settings().save_audio:
+    if audio and get_settings().save_audio:
         _save_recording(session, pending["q_index"], audio, mime_type)
 
-    # 1. What did you say?
-    try:
-        heard = _transcribe(audio, mime_type, language)
-    except SpeechError as exc:
-        raise HTTPException(502, f"Speech-to-text failed: {exc}")
+    # 1. What did you say? Already known when the page transcribed it live while you spoke
+    # (/listen); otherwise the recording goes to the pre-recorded speech-to-text.
+    if live_text is not None:
+        heard = {"text": live_text, "confidence": None}
+    else:
+        try:
+            heard = _transcribe(audio, mime_type, language)
+        except SpeechError as exc:
+            raise HTTPException(502, f"Speech-to-text failed: {exc}")
     timings["speech_to_text"] = round((perf_counter() - start) * 1000)
     if not heard["text"]:
         raise HTTPException(422, "No speech recognised. Start recording, give your answer, then stop and try again.")
@@ -442,22 +458,107 @@ def _voice_turn(graph, session: Session, audio: bytes, mime_type: str, db: DB) -
 def voice_turn(
     session_id: uuid.UUID,
     request: Request,
-    audio: UploadFile = File(..., description="Your recorded answer (webm, ogg, mp4 or wav)"),
+    audio: UploadFile | None = File(None, description="Your recorded answer (webm, ogg, mp4 or wav)"),
+    transcript: str | None = Form(None, max_length=MAX_TRANSCRIPT_CHARS,
+                                  description="What /listen heard while you spoke; then the audio is optional"),
     db: DB = Depends(get_db),
     user: User = Depends(current_user),
 ) -> dict:
     graph = request.app.state.graph
     session = owned_session(db, user, session_id)
     _waiting_answer(graph, session)
-    limit = get_settings().max_recording_bytes
-    data = audio.file.read(limit + 1)
-    if not data:
+    live_text = (transcript or "").strip() or None
+    data = None
+    if audio is not None:
+        limit = get_settings().max_recording_bytes
+        data = audio.file.read(limit + 1)
+        if len(data) > limit:
+            raise HTTPException(413, "The recording is too long. Keep each answer under 3 minutes.")
+    if not data and live_text is None:
         raise HTTPException(422, "The recording is empty")
-    if len(data) > limit:
-        raise HTTPException(413, "The recording is too long. Keep each answer under 3 minutes.")
     with usage.attribute(user.id, session.id), \
             tracing.private_unless(tracing.may_show(user, session)):  # Deepgram and ElevenLabs calls are this user's
-        return _voice_turn(graph, session, data, audio.content_type or "", db)
+        return _voice_turn(graph, session, data, audio.content_type if audio else "", db, live_text)
+
+
+# ---------- live transcription ----------
+
+@router.websocket("/sessions/{session_id}/listen")
+async def listen(websocket: WebSocket, session_id: uuid.UUID, db: DB = Depends(get_db),
+                 user: User = Depends(current_user)):
+    """Live transcription: your answer's audio in, the words heard so far out, while you speak.
+
+    A WebSocket is a connection that stays open both ways. The page opens it when you start
+    answering and sends the recording in small binary pieces (every 250 ms); the server relays
+    them to Deepgram's streaming API (app/voice/stt_live.py) and sends back, as JSON text:
+      {"type": "text", "final": "...", "interim": "..."}  each time more is heard
+      {"type": "done", "text": "..."}                     the whole answer, after {"type": "stop"}
+      {"type": "error", "detail": "..."}                  the page then sends the recording instead
+    The page then sends the answer's text to POST /turn as `transcript`, so the turn skips the
+    second transcription. Nothing is stored here: the graph only changes in /turn.
+
+    Checked before the socket opens: the login cookie (current_user), that the page is ours
+    (same_origin: WebSockets skip the HTTP Origin middleware), that the session is yours and
+    waiting for an answer. Listening stops by itself after MAX_RECORDING_SECONDS plus a margin.
+    """
+    if not same_origin(websocket.headers):
+        return await websocket.close(code=POLICY_VIOLATION, reason="Refused: another website")
+    try:
+        session = owned_session(db, user, session_id)
+        language = _language(websocket.app.state.graph, session)
+        _waiting_answer(websocket.app.state.graph, session)
+        transcriber = get_live_stt()
+    except HTTPException as exc:
+        return await websocket.close(code=POLICY_VIOLATION, reason=str(exc.detail)[:120])
+    except SpeechError as exc:
+        return await websocket.close(code=POLICY_VIOLATION, reason=str(exc)[:120])
+    db.close()  # give the database connection back: the socket can stay open for minutes
+    await websocket.accept()
+
+    settings = get_settings()
+    loop = asyncio.get_running_loop()
+    stop_at = loop.time() + settings.max_recording_seconds + LIVE_GRACE_SECONDS
+    connected = True
+
+    async def audio_from_page():
+        """The pieces of audio the page sends, until it says "stop", leaves or takes too long."""
+        nonlocal connected
+        received = 0
+        while loop.time() < stop_at:
+            try:
+                message = await asyncio.wait_for(websocket.receive(), timeout=stop_at - loop.time())
+            except TimeoutError:
+                return
+            if message["type"] == "websocket.disconnect":
+                connected = False
+                return
+            if message.get("bytes"):
+                received += len(message["bytes"])
+                if received > settings.max_recording_bytes:
+                    return
+                yield message["bytes"]
+            elif message.get("text") and json.loads(message["text"]).get("type") == "stop":
+                return
+
+    async def send(payload: dict) -> None:
+        nonlocal connected
+        if connected:
+            try:
+                await websocket.send_json(payload)
+            except Exception:  # the page left: keep listening to the end, so the bill is recorded
+                connected = False
+
+    async def show(final: str, interim: str) -> None:
+        await send({"type": "text", "final": final, "interim": interim})
+
+    try:
+        with usage.attribute(user.id, session.id):  # Deepgram's streaming minutes are this user's
+            result = await transcriber.transcribe(audio_from_page(), language, show)
+        await send({"type": "done", "text": result.text})
+    except Exception as exc:  # SpeechError, or anything unexpected: the page falls back to /turn
+        await send({"type": "error", "detail": str(exc)[:300]})
+    if connected:
+        await websocket.close()
 
 
 @router.post("/sessions/{session_id}/speak", response_class=Response)

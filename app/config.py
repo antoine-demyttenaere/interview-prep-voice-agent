@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     stt_provider: str = "deepgram"  # speech-to-text
     deepgram_api_key: str = ""
     stt_model: str = "nova-3"
+    # Show your words while you speak (Deepgram streaming over a WebSocket, app/voice/stt_live.py).
+    # Off: the page sends the recording once you stop, as before.
+    live_transcription: bool = True
     tts_provider: str = "elevenlabs"  # text-to-speech
     elevenlabs_api_key: str = ""
     tts_model: str = "eleven_flash_v2_5"  # low latency; speaks en, fr, es

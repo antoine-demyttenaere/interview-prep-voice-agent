@@ -13,13 +13,17 @@ How it decides, on every request:
    page doesn't write to the database on every click.
 
 401 ("Unauthorized") means "log in first"; the web page shows its login screen when it gets one.
+It takes an HTTPConnection (what a normal request and a WebSocket have in common), so the same
+check guards the live transcription WebSocket (/sessions/{id}/listen), which carries the cookie
+in its opening handshake.
 Tests replace this dependency with a fixed test user (tests/conftest.py), except in
 tests/test_auth.py, which tests the real thing.
 """
 
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, HTTPException
+from starlette.requests import HTTPConnection
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DB
 
@@ -30,9 +34,9 @@ from app.db.session import get_db
 SEEN_EVERY = timedelta(minutes=10)
 
 
-def current_login(request: Request, db: DB = Depends(get_db)) -> LoginSession:
-    """The valid login behind this request's cookie, or a 401."""
-    token = request.cookies.get(COOKIE_NAME)
+def current_login(conn: HTTPConnection, db: DB = Depends(get_db)) -> LoginSession:
+    """The valid login behind this request's (or WebSocket's) cookie, or a 401."""
+    token = conn.cookies.get(COOKIE_NAME)
     if token:
         now = datetime.now(timezone.utc)
         login = db.scalar(

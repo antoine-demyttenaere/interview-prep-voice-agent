@@ -944,6 +944,10 @@ kbd { border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; font-
 
 /* "..." while you speak or the interviewer prepares the next question */
 .line.pending { opacity: 0.85; }
+/* Live transcription: your words appear in your bubble while you speak; the part Deepgram is
+   still guessing is lighter, and settles when it is sure */
+.live-text { margin: 0; }
+.live-text .interim { opacity: 0.6; }
 .dots { display: inline-flex; gap: 5px; padding: 6px 2px 2px; }
 .dots i { width: 8px; height: 8px; border-radius: 50%; background: var(--primary); animation: dot 1.2s infinite ease-in-out; }
 .line.candidate .dots i { background: var(--record); }

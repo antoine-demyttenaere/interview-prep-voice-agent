@@ -16,6 +16,10 @@ Requests without an Origin are let through: they don't come from a web page (the
 curl, the tests), and they carry no browser cookie unless their author put one there on purpose.
 The scheme (http / https) is not compared, because behind a load balancer the server sees http
 while the browser used https.
+
+WebSockets (the live transcription, /sessions/{id}/listen) skip HTTP middlewares, so that route
+calls same_origin() itself on its opening handshake: without it, another page could open the
+socket with your cookie ("cross-site WebSocket hijacking").
 """
 
 from urllib.parse import urlsplit
@@ -26,9 +30,13 @@ from fastapi.responses import JSONResponse
 UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
 
 
+def same_origin(headers) -> bool:
+    """True when there is no Origin header, or it names this server (its Host header)."""
+    origin = headers.get("origin")
+    return origin is None or urlsplit(origin).netloc.lower() == headers.get("host", "").lower()
+
+
 async def check_origin(request: Request, call_next):
-    origin = request.headers.get("origin")
-    if request.method in UNSAFE and origin is not None:
-        if urlsplit(origin).netloc.lower() != request.headers.get("host", "").lower():
-            return JSONResponse(status_code=403, content={"detail": "Request refused: it came from another website."})
+    if request.method in UNSAFE and not same_origin(request.headers):
+        return JSONResponse(status_code=403, content={"detail": "Request refused: it came from another website."})
     return await call_next(request)

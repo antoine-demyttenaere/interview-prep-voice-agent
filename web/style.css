@@ -326,6 +326,23 @@ h3 { font-size: 1rem; margin: 0 0 8px; }
 .account-form .card-head { margin-bottom: 4px; }
 .account-form input { margin: 0; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 4px; }
+
+/* "Check your CV" dialog: same card as above, wider, with an indigo icon tile. Each personal
+   detail found is a row (ticked = taken out) with its kind as a small Sun tag; the CV as it will
+   be saved folds open below, in a Sky tint, with each removed part shown as an indigo chip. */
+.review-dialog { width: min(640px, calc(100vw - 32px)); border-color: var(--border); }
+.review-dialog .card-icon { background: var(--primary); box-shadow: 0 4px 12px color-mix(in srgb, var(--primary) 30%, transparent); }
+.review-items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 38vh; overflow-y: auto; }
+.review-items li { padding: 7px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+.review-items .check { align-items: center; margin: 0; }
+.review-items .found-text { overflow-wrap: anywhere; }
+.review-items input:not(:checked) ~ .found-text { text-decoration: line-through; color: var(--muted); }
+.kind-tag { flex: none; padding: 1px 8px; border-radius: 999px; background: var(--sun-soft); border: 1px solid var(--sun-line); font-size: 0.8rem; font-weight: 600; }
+.review-preview summary { cursor: pointer; color: var(--primary); font-weight: 600; }
+.cv-preview { margin-top: 8px; max-height: 30vh; overflow-y: auto; padding: 10px 12px; border: 1px solid var(--sky-line); border-radius: 10px; background: var(--sky-soft); white-space: pre-wrap; font-size: 0.85rem; }
+.cv-preview mark { padding: 0 4px; border-radius: 6px; background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+.note-warn { margin: 0; padding: 8px 12px; border-radius: 10px; background: var(--warn-soft); color: var(--warn); font-size: 0.9rem; }
+.note-warn[hidden] { display: none; }
 .auth-card input[name="code"] { font-family: var(--font-heading); font-size: 1.4rem; letter-spacing: 0.3em; text-align: center; }
 .muted { color: var(--muted); font-weight: 400; }
 .small { font-size: 0.9rem; }
@@ -920,10 +937,17 @@ details.card summary { cursor: pointer; font-weight: 600; }
 .end-row { display: flex; justify-content: center; padding-top: 14px; border-top: 1px solid var(--border); }
 .end-row .btn { width: 100%; }
 #timings { margin: 0; text-align: center; }
+/* "Share this session with the developer": a quiet checkbox under the controls */
+.share-row { display: flex; flex-direction: column; gap: 2px; font-size: 0.9rem; }
+.share-row[hidden] { display: none; }
 kbd { border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; font-size: 0.85em; }
 
 /* "..." while you speak or the interviewer prepares the next question */
 .line.pending { opacity: 0.85; }
+/* Live transcription: your words appear in your bubble while you speak; the part Deepgram is
+   still guessing is lighter, and settles when it is sure */
+.live-text { margin: 0; }
+.live-text .interim { opacity: 0.6; }
 .dots { display: inline-flex; gap: 5px; padding: 6px 2px 2px; }
 .dots i { width: 8px; height: 8px; border-radius: 50%; background: var(--primary); animation: dot 1.2s infinite ease-in-out; }
 .line.candidate .dots i { background: var(--record); }

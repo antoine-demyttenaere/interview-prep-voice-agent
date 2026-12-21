@@ -9,7 +9,7 @@
 
 The browser records WebM/Opus (Chrome, Edge), Ogg (Firefox) or MP4 (Safari); Deepgram detects
 the format itself, we only pass the Content-Type. Streaming recognition (words appearing while
-you speak) is Phase 6.
+you speak) is in stt_live.py; this pre-recorded API is the fallback when it fails or is off.
 Each transcription is recorded with its audio length and cost (app/costs/usage.py, Phase 4.5).
 """
 

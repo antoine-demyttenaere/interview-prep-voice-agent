@@ -1,7 +1,7 @@
 """Usage recording: writes one row to the usage table for every paid API call, with its cost.
 
 Called right after each successful paid call: record_claude() from app/llm.py, and
-record_units() from app/voice/stt.py (Deepgram), app/voice/tts.py (ElevenLabs) and
+record_units() from app/voice/stt.py and stt_live.py (Deepgram), app/voice/tts.py (ElevenLabs) and
 app/rag/embeddings.py (Voyage). Prices come from app/costs/pricing.py (pricing.yaml).
 
 Whose call is it? Those functions don't know which user or session they work for: they run deep

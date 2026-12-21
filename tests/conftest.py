@@ -16,6 +16,9 @@ pytest loads conftest.py automatically.
   before each test, so attempts from one test or one earlier run never lock out the next.
 - No real email: FakeMailer replaces app/mail in EVERY test (autouse fixture `mailbox`) and keeps
   each email in a list; mailbox.code_for(email) reads the latest 6-digit code sent there.
+- No real CV check: FakePersonalDetails replaces the Haiku call of app/rag/redact.py in EVERY
+  test (autouse fixture `fake_redactor`). It lists the value of each "Name:" and "Address:" line
+  as a name / an address; the patterns (emails, phones...) are the real ones.
 - Generous cost limits: the usage table is emptied before each test and the budgets and the
   "interviews per day" limit are set very high (fixture `generous_limits`), since the test
   account starts many interviews (it also has no practice and an endless interview quota). A
@@ -47,7 +50,7 @@ from app.db.models import AuthAttempt, Usage, User  # noqa: E402
 from app.db.session import get_engine  # noqa: E402
 from app.graph import nodes  # noqa: E402
 from app.main import app  # noqa: E402
-from app.rag import embeddings  # noqa: E402
+from app.rag import embeddings, redact  # noqa: E402
 from app.graph.schemas import (  # noqa: E402
     AnswerEvaluation,
     CriterionScore,
@@ -226,4 +229,31 @@ class FakeEmbedder:
 def fake_embedder(monkeypatch):
     f = FakeEmbedder()
     monkeypatch.setattr(embeddings, "get_embedder", lambda: f)
+    return f
+
+
+class FakePersonalDetails:
+    """Stands in for Haiku in app/rag/redact.py: "Name: X" lines give a name, "Address: Y" an address."""
+
+    def __init__(self):
+        self.calls = 0
+        self.fail = False  # set True to act like a Claude error
+
+    def structured(self, *, user, schema, **_):
+        from app.llm import LLMError
+
+        self.calls += 1
+        if self.fail:
+            raise LLMError("fake failure")
+        items = [
+            redact.PersonalDetail(text=m.group(2).strip(), kind="name" if m.group(1) == "Name" else "address")
+            for m in re.finditer(r"^(Name|Address):(.+)$", user, re.MULTILINE)
+        ]
+        return schema(items=items)
+
+
+@pytest.fixture(autouse=True)
+def fake_redactor(monkeypatch):
+    f = FakePersonalDetails()
+    monkeypatch.setattr(redact, "structured", f.structured)
     return f

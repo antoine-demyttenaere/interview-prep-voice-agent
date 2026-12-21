@@ -48,8 +48,9 @@ claude:  # dollars per million tokens
     cache_read: 0.40
     output: 20.00
 
-deepgram:  # speech-to-text, dollars per minute of audio (pre-recorded, pay as you go)
-  nova-3: 0.0043
+deepgram:  # speech-to-text, dollars per minute of audio (pay as you go)
+  nova-3: 0.0043            # pre-recorded: the whole answer sent once you stop
+  nova-3-streaming: 0.0077  # live: words shown while you speak (app/voice/stt_live.py)
   default: 0.0043
 
 elevenlabs:  # text-to-speech, dollars per 1,000 characters sent

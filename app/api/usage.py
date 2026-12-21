@@ -46,6 +46,9 @@ def get_usage(db: DB = Depends(get_db), user: User = Depends(current_user)) -> d
         "you": you,
         "limits": {
             "max_recording_seconds": s.max_recording_seconds,
+            # the page shows your words while you speak, and sends the audio only when needed
+            "live_transcription": s.live_transcription,
+            "save_audio": s.save_audio,
             "max_spoken_chars": s.max_spoken_chars,
             "max_questions": s.max_questions,
             "practice_questions": s.practice_questions,

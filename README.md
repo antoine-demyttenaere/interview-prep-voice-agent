@@ -97,7 +97,8 @@ The app is meant to run on your own machine, and both ports are bound to `127.0.
 
 - Your real documents go in `my_docs/`, eval cases built from your own answers go in `evals/private/`, and recordings go in `evals/audio/`. Git ignores all three.
 - Everything in `samples/` and `evals/answer_scoring/cases.yaml` is fictional.
-- Everything sent to Claude is also recorded in your LangSmith traces, which you can turn off with `LANGSMITH_TRACING=false`.
+- Before a CV is stored, what an interview doesn't need is taken out: phone numbers, email addresses, profile links and bank numbers by patterns, and names, addresses, birth dates and other personal facts found by Claude (Haiku). The page shows the list first, and you can keep any item. Recruiter emails, notes and other documents lose their contact details too. What is taken out is never stored, embedded or used in an interview (the check itself sends the CV to Claude once).
+- Everything sent to Claude is also recorded in the developer's LangSmith traces, which can be turned off with `LANGSMITH_TRACING=false`. Other users' traces hide every text: they show which steps ran, how long they took and any errors, but not what was said, unless you tick "Share this session with the developer" during an interview, which shows that session's text from then on.
 
 ## Status
 

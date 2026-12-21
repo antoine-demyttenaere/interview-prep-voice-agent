@@ -12,7 +12,8 @@ Each class is one table and each Mapped[...] attribute one column. Code works wi
   document, so a search can filter on them without a join.
 - QuestionBankItem: a seeded technical / system design question, with its embedding.
 - Session: one practice run. Its progress (questions, answers, scores) is not stored here: it is
-  in LangGraph's checkpoint tables, under the session's thread_id.
+  in LangGraph's checkpoint tables, under the session's thread_id. share_for_debugging says
+  whether its owner lets the developer see its full traces (app/tracing.py).
 - User: one account, known by its email (you log in with a code sent by email; an admin can
   also have a password, Phase 4.8). LoginSession: one logged-in browser or CLI run; its token lives in a cookie and only a
   hash of it is stored here (app/auth/ uses both). Not to be confused with Session above, which
@@ -139,6 +140,9 @@ class Session(Base):
     brief_revisions: Mapped[int] = mapped_column(Integer, default=0)
     # "practice" (short: 3 questions, Haiku feedback; a new account's first session) or "interview"
     kind: Mapped[str] = mapped_column(String(20), default="interview")
+    # The owner chose to share this session's full LangSmith traces with the developer
+    # (app/tracing.py); false = traces show their structure but no text.
+    share_for_debugging: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
 
 
 class User(Base):

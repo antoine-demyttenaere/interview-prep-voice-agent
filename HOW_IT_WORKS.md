@@ -65,7 +65,7 @@ Everything except Claude, Deepgram, ElevenLabs, Voyage AI and LangSmith runs on 
 | **LangGraph** | A library for building step-by-step AI workflows as a graph. It can save progress (checkpointer) and pause for a human (interrupt). | [app/graph/](app/graph/) |
 | **Claude (Anthropic API)** | The AI model. Sonnet 5.5 for careful work (brief, plan, feedback), Haiku 5.5 for fast turns (asking, scoring). | [app/llm.py](app/llm.py) |
 | **LangSmith** | A tracing service: records every Claude call and graph step so you can inspect and debug them. | [app/llm.py](app/llm.py) (`wrap_anthropic`) |
-| **Deepgram** | Speech-to-text (STT): turns your recorded answer into text. Model `nova-3`, English, French and Spanish. | [app/voice/stt.py](app/voice/stt.py) |
+| **Deepgram** | Speech-to-text (STT): turns your answer into text, live while you speak (streaming over a WebSocket) or from the whole recording. Model `nova-3`, English, French and Spanish. | [app/voice/stt_live.py](app/voice/stt_live.py), [app/voice/stt.py](app/voice/stt.py) |
 | **ElevenLabs** | Text-to-speech (TTS): turns the interviewer's words into a natural voice. Model `eleven_flash_v2_5`, built for low latency. | [app/voice/tts.py](app/voice/tts.py) |
 | **httpx** | A Python HTTP client, used to call Deepgram and ElevenLabs. | app/voice/ |
 | **MediaRecorder** | The browser's built-in recorder: it captures the microphone between your clicks on the button. | [web/app.js](web/app.js) |
@@ -84,6 +84,7 @@ app/
   main.py              The server's entry point: starts the checkpointer, mounts the routes, /health
   config.py            Settings read from .env (models, limits, budgets, database URL)
   llm.py               The only place that calls Claude: structured() and text_reply(); records each call's cost
+  tracing.py           Trace privacy: other users' LangSmith traces show steps and timings but no text, unless shared
   costs/               Cost control (Phase 4.5)
     pricing.py         Reads pricing.yaml: what a call used -> dollars
     usage.py           Writes one row per paid call to the usage table, for the right user and session
@@ -101,8 +102,8 @@ app/
     account.py         Deletes an account and everything it owns, checkpoints included
     routes.py          /auth/config, /auth/start, /auth/verify, /auth/password-login, /auth/google, /auth/logout, /auth/me
   api/
-    interviews.py      Interviews, and documents: paste, upload, list the CV, delete
-    sessions.py        Start a session, resume it with your reply, retry a failed step; list your latest sessions
+    interviews.py      Interviews, and documents: paste, upload, list the CV, delete; preview what personal details are taken out
+    sessions.py        Start a session, resume it with your reply, retry a failed step; list your latest sessions; share one for debugging
     usage.py           GET /usage: what's left (an admin: spend and budgets); POST /access-requests ("Request more"); grant_more
   graph/               The interviewer (LangGraph)
     state.py           What the graph remembers (the "state")
@@ -115,10 +116,12 @@ app/
     __init__.py        Sending email: console (prints it in the logs, local) or Amazon SES (AWS)
   voice/
     __init__.py        SpeechError, and the supported languages (en, fr, es)
-    stt.py             Speech-to-text: the interface + Deepgram
+    stt.py             Speech-to-text: the interface + Deepgram (the whole recording at once)
+    stt_live.py        Live speech-to-text: Deepgram streaming, your words while you speak
     tts.py             Text-to-speech: the interface + ElevenLabs
   rag/                 Searching your documents (retrieval-augmented generation)
     parsers.py         PDF, Word, .eml and text files -> text (and HTML -> text)
+    redact.py          Takes personal details (phone, email, address, name...) out of a document before it is stored
     webpage.py         A link -> the page's readable text
     chunking.py        Text -> chunks of a few paragraphs
     embeddings.py      The embedding interface + Voyage AI
@@ -127,7 +130,7 @@ app/
   db/
     models.py          Tables as Python classes: Interview, Document, Chunk, QuestionBankItem, Session, User, LoginSession, EmailCode, AuthAttempt, AccessRequest, Usage, QuestionAudio
     session.py         Database connection, and get_db() for routes
-    migrations/        Alembic: env.py, the template, and versions/0001 to 0013
+    migrations/        Alembic: env.py, the template, and versions/0001 to 0014
 prompts/               Every text sent to Claude, one file per step, plus modes/ (the 4 interview types)
 rubrics/               Scoring criteria per interview type (YAML)
 question_bank/         Seeded questions for the technical backend and system design types (YAML)
@@ -137,6 +140,7 @@ scripts/
   create_user.py       Creates an account: your own admin account (offers to set its password)
   manage_users.py      Admin: list accounts, disable / enable, delete; requests and grant; admin passwords
   smoke_claude.py      Quick check that the key, models and tracing work
+  replay_session.py    Admin: re-runs one step of a shared session with full tracing, to debug it
   seed_question_bank.py  Loads question_bank/ into the database and embeds it (runs on every start)
   embed_documents.py   Embeds documents that have no chunks yet
   check-phase0.ps1     Phase 0 check in one command
@@ -272,6 +276,16 @@ Both send the same requests:
 - `POST /documents` (pasted text) or `POST /documents/upload` (a file) for the CV, with no `interview_id`. Your CV is stored once and shared by all your interviews (other users have their own).
 - The same for the job post and any emails or notes, with the interview's id.
 
+### Step 1a: personal details are taken out first
+
+A CV holds things an interview never needs: a phone number, an email address, a home address, a date of birth, the person's name. Friends and other users upload theirs, so these details are taken out **before** the document is stored ([redact.py](app/rag/redact.py)). Whatever is taken out is never stored, embedded, used in a brief or seen in a trace, so every later step is safer without having to think about it.
+
+1. **Finding them.** Regular expressions (patterns that describe a format) catch emails, phone numbers (9 to 15 digits starting like a phone: `+`, `0`, a bracket, or 3-3-3 groups, so `2019 - 2021` is left alone), IBANs and LinkedIn profile links. For a CV only, Haiku also reads it ([find_personal_details.md](prompts/find_personal_details.md)) and points at names, addresses, birth dates, ID numbers and other personal facts, which no pattern can find. Claude only **lists the exact strings**; the code does the replacing, so Claude never rewrites the CV and nothing else can be lost. Each part of a full name it finds is added too ("Anna Martin" also gives "Anna"). If the call fails, the patterns' list is still used and the page says names and addresses were not checked.
+2. **Reviewing them.** On the page, a new CV first goes to `POST /documents/redaction-preview`, which saves nothing. A dialog lists what was found, each item ticked ("taken out"), with the CV as it will be saved below; untick anything you want to keep.
+3. **Saving.** The reviewed list goes with the save as `remove` (`POST /documents` in JSON, `POST /documents/upload` as JSON text in a form field), and the server replaces exactly those strings with `[phone]`, `[name]`... (whole words only: removing "Ann" leaves "Annual" alone). Without `remove` (the CLI, the API docs), the server finds them itself; `remove: []` keeps everything.
+
+Which documents: a CV gets the full check; recruiter emails, notes and "other" documents lose their contact details (patterns only: the brief needs the interviewers' names); job posts and web pages are public and stay as they are.
+
 ### Step 1b: your documents become searchable
 
 Each new document is **ingested** right after it is saved ([ingest.py](app/rag/ingest.py)):
@@ -394,6 +408,30 @@ sequenceDiagram
   B->>B: shows the transcript, plays the voice
 ```
 
+**Live transcription** (`LIVE_TRANSCRIPTION=true`, the default) adds a second connection while you speak, so your words appear in your bubble as you say them:
+
+```mermaid
+sequenceDiagram
+  participant B as Browser (app.js)
+  participant L as API (/listen, WebSocket)
+  participant D as Deepgram streaming
+  B->>L: open the socket when you start answering
+  loop every 250 ms while you speak
+    B->>L: a piece of the recording
+    L->>D: the same piece
+    D-->>L: the words so far (final + interim)
+    L-->>B: {"type": "text", "final": ..., "interim": ...}
+  end
+  B->>L: {"type": "stop"} once you click again
+  L->>D: CloseStream
+  D-->>L: the last words, then the audio's length (billed)
+  L-->>B: {"type": "done", "text": "the whole answer"}
+```
+
+A **WebSocket** is a connection that stays open both ways, unlike a normal request that sends one thing and gets one answer. [stt_live.py](app/voice/stt_live.py) relays the audio to Deepgram's streaming API, which sends back two kinds of text: **interim** results (its current guess for the last words, which can still change; shown lighter) and **final** ones (settled). The answer is all the finals joined. Then the page calls `POST /turn` with that text as `transcript` instead of the audio, so step 1 below is skipped: the turn is faster (no second transcription) and the upload is smaller. The audio goes too only with `SAVE_AUDIO=true`.
+
+Nothing is lost if it fails: the page keeps the whole recording while it streams, and if the socket can't open, Deepgram fails, or the final text doesn't arrive within 8 seconds, it sends the recording to `/turn` as before. The socket checks the same things as the other routes before it opens (your login cookie, that the session is yours and waiting for an answer) plus the page's `Origin`, since WebSockets skip the HTTP middleware ([origin.py](app/auth/origin.py) `same_origin`); it stops listening by itself after `MAX_RECORDING_SECONDS` plus 15 s. Streaming costs more per minute than a whole recording ($0.0077 instead of $0.0043 for `nova-3`, `nova-3-streaming` in [pricing.yaml](pricing.yaml)): about 2 cents for a 3-minute answer, recorded per user like every paid call. `LIVE_TRANSCRIPTION=false` in `.env` turns it off.
+
 In [sessions.py](app/api/sessions.py), `_voice_turn` runs these three steps and times each one. The page shows the timings under the transcript, for example `Turn 2.8 s = listening 0.4 s + interviewer 1.9 s + voice 0.5 s`. The Phase 2 target is about 3 s per turn.
 
 - The graph doesn't know whether you typed or spoke: it receives text either way. Voice is a layer around it.
@@ -462,6 +500,7 @@ There are two kinds of tables in the same Postgres database:
 | --- | --- | --- |
 | `interviews`, `documents`, `sessions` | us ([models.py](app/db/models.py), created by Alembic migrations) | what you created: interviews (with their language), document texts, the list of sessions, approved briefs |
 | `users`, `login_sessions`, `email_codes`, `auth_attempts` | us (migrations 0005, 0008, 0010 and 0012, which gives admins an optional `password_hash`; 0006 adds `user_id` to interviews, documents and chunks; 0010 drops passwords and the old invites) | accounts (email, admin, disabled, when the email was verified), logins (the hash of each cookie's token, its expiry), login codes (HMAC, purpose, expiry, tries, used or not) and recent codes sent / wrong codes (for the limits; kept one day) |
+| `sessions.share_for_debugging` | us (migration 0014) | whether the owner shared this session's full traces with the developer (false by default) |
 | `access_requests` | us (migration 0011, which also adds `practice_quota` / `interview_quota` to `users` and `kind` to `sessions`) | each "Request more": who, their message, when, and what was granted |
 | `usage`, `question_audio` | us (migration 0009, which also adds `questions_started_at` and `brief_revisions` to `sessions`) | one row per paid API call (provider, model, what it used, its cost, user and session; kept when the account is deleted, without the link) and the spoken audio of each question, so replays are free |
 | `chunks`, `question_bank` | us (migration 0004) | the searchable pieces of your documents and the seeded questions, each with an embedding (`vector(1024)`) and an HNSW index for fast search |
@@ -517,7 +556,7 @@ All calls go through [app/llm.py](app/llm.py):
 
 Every paid call is priced and recorded, so the app can stop itself before it spends too much (Phase 4.5, [app/costs/](app/costs/)).
 
-**Recording.** Each provider is called from one place, and that place records the call right after a successful answer: [llm.py](app/llm.py) (Claude: the four kinds of tokens of `response.usage`, priced by `response.model`, so a fallback model is priced right), [stt.py](app/voice/stt.py) (Deepgram: the seconds of audio from its reply), [tts.py](app/voice/tts.py) (ElevenLabs: the characters sent) and [embeddings.py](app/rag/embeddings.py) (Voyage: the tokens from its reply). [usage.py](app/costs/usage.py) multiplies by the prices in [pricing.yaml](pricing.yaml) (re-read when it changes, like the prompts) and writes a row to `usage`. If writing the row fails, it only logs a warning: bookkeeping never stops an interview.
+**Recording.** Each provider is called from one place, and that place records the call right after a successful answer: [llm.py](app/llm.py) (Claude: the four kinds of tokens of `response.usage`, priced by `response.model`, so a fallback model is priced right), [stt.py](app/voice/stt.py) and [stt_live.py](app/voice/stt_live.py) (Deepgram: the seconds of audio from its reply, streaming priced as `nova-3-streaming`), [tts.py](app/voice/tts.py) (ElevenLabs: the characters sent) and [embeddings.py](app/rag/embeddings.py) (Voyage: the tokens from its reply). [usage.py](app/costs/usage.py) multiplies by the prices in [pricing.yaml](pricing.yaml) (re-read when it changes, like the prompts) and writes a row to `usage`. If writing the row fails, it only logs a warning: bookkeeping never stops an interview.
 
 **Whose call is it?** The provider code runs deep inside the graph and doesn't know who it works for. So the routes wrap their work in `with usage.attribute(user_id, session_id):` ([sessions.py](app/api/sessions.py) around `graph.invoke`, the voice turn and `/speak`; [interviews.py](app/api/interviews.py) around ingestion). That stores the two ids in a **ContextVar**, a variable private to the current request, which LangGraph copies into the threads that run the nodes. Calls outside any such block (seeding the question bank, evaluations, the smoke test) are recorded with no user and still count in the budgets.
 
@@ -553,7 +592,14 @@ A spoken turn is one trace named **voice_turn**, with `speech_to_text`, the grap
 
 When a question or score looks wrong, this is where you see why. You can copy the prompt into the LangSmith Playground, adjust it, then update the file in `prompts/`.
 
-Privacy: traces contain everything sent to Claude, including your documents and answers.
+**Privacy: whose traces show their text** ([tracing.py](app/tracing.py)). A trace has two parts: its structure (which node ran, in what order, how long it took, the model, tokens, errors, scores and yes/no decisions), which is what most debugging needs, and its content (prompts with the CV and the brief, answers, Claude's replies), which is personal. So:
+
+- an admin's own sessions are traced in full;
+- everyone else's are traced with every text replaced by `[hidden: N chars]`; numbers, true/false values and a few technical fields (`model`, `stop_reason`, `role`...) stay visible. So when a friend says "it froze on question 3", you still see which node failed, the error and how long Claude took;
+- a user can tick **Share this session with the developer** on the interview page (`PUT /sessions/{id}/sharing`, `sessions.share_for_debugging`): from then on that session is traced in full. Earlier turns stay masked;
+- for those earlier turns, `scripts/replay_session.py SESSION_ID` lists the saved steps of a shared session (the checkpoints hold the full state after each node), and `--step N` re-runs that node's function on that state, outside the graph (the user's session is not changed), with full tracing. It refuses a session that wasn't shared, unless it is yours.
+
+How it works: LangSmith sends traces through a **Client**. The routes wrap their work in `tracing.private_unless(tracing.may_show(user, session))`, which, when the text must be hidden, makes a second Client, built with `hide_inputs` / `hide_outputs` functions (`mask()`), the current one with `langsmith.tracing_context(client=...)`. LangGraph's tracer and the Anthropic wrapper both take their client from that context, and it is a ContextVar, so it reaches the graph's threads. Scripts, evals and LangGraph Studio keep the normal client and full traces. Evaluations are unaffected: they run on your own cases.
 
 ---
 
@@ -582,6 +628,8 @@ docker compose exec api pytest -q
 - that each user sees only their own data ([tests/test_ownership.py](tests/test_ownership.py)): every interview, document and session route answers 404 to another user (and changes nothing), nobody can attach a document to someone else's interview, and another user's CV never reaches your CV list, your brief or your search;
 - that the interviewer's prompt receives the matching passages and the transcript records their source;
 - that the technical types use the question bank and that system design allows 3 follow-ups;
+- privacy ([tests/test_privacy.py](tests/test_privacy.py), with a fake CV check that lists "Name:" and "Address:" lines): the patterns find emails, phones, IBANs and LinkedIn links but not years or percentages; only whole words are replaced; a saved CV keeps none of its personal details, in its text or its chunks; a reviewed `remove` list is applied exactly, and `[]` keeps everything; a failed check still removes contact details; job posts are left alone and recruiter emails keep their names; the preview saves nothing; other users' graph runs use the masking LangSmith client (checked from inside a node), a shared session or an admin's the normal one; `mask()` hides texts and keeps numbers, booleans and technical fields;
+- live transcription ([tests/test_live_transcription.py](tests/test_live_transcription.py)): through the `/listen` WebSocket with a fake provider, the words come back while "speaking", then the whole answer, and `/turn` with that `transcript` skips the second transcription; a provider failure is an "error" message; the socket is refused (code 1008) when the session isn't waiting for an answer, from another website, or without a login; Deepgram's messages (finals, interims, silence, the audio's length) are put together right; and the real streaming client, against a small fake Deepgram server on localhost, sends the key, relays the audio, ends with CloseStream and records the streaming seconds;
 
 **Logged in by default:** the other tests don't log in. A fixture in [conftest.py](tests/conftest.py) replaces `current_user` with a test account (`tests@example.com`) for every test; the account tests take the `real_auth` fixture, which turns that off and goes through the real cookie check.
 
@@ -624,6 +672,7 @@ The first evaluation covers **answer scoring + follow-ups** (the `evaluate_answe
 | continue a session | `python scripts/interview_cli.py resume SESSION_ID` |
 | try the API by hand | open http://localhost:8000/docs |
 | run the tests | `docker compose exec api pytest -q` |
+| debug a session a user shared (list its steps, then re-run one with full tracing; `--step` is a real Claude call) | `docker compose exec api python scripts/replay_session.py SESSION_ID` (then `--step N`) |
 | check Claude and LangSmith | `docker compose exec api python scripts/smoke_claude.py` |
 | open a database shell | `docker compose exec db psql -U app -d interview` |
 | after editing requirements.txt | `docker compose up -d --build` |
@@ -828,7 +877,8 @@ Postgres is on port **5433** on your machine, not the usual 5432. The database n
 | 4.7. Open sign-up by email code, 1 practice with your own documents, 2 interviews, "Request more" (replaces invite codes and passwords) | built and tested: log in and sign up with an emailed code (no passwords or invites), delete-my-account by code, CLI code login; the practice (3 questions, Haiku feedback), quotas of 1 practice and 2 interviews, "Request more" and grant, the practice budget. Sending real emails (Amazon SES) comes with Phase 5. The final check (a new person signs up and uses everything) is yours to run |
 | 4.8. Admin login with a password; no per-user limits for admins | built and tested: set-password / clear-password, "Admin? Log in with a password", CLI with INTERVIEW_PASSWORD; admins skip the daily and revision limits, budgets and size limits still apply. Setting your own password and the check are yours to do |
 | 4.9. Login and header polish: one email field that asks admins for their password, Continue with Google, the Practiss logo, what's left in the header, instant return to a brief | built and tested: admin detection on "Continue", `POST /auth/google` (migration 0013), the logo (top left, back to a new interview) and app icon, the header shows users what's left and no money, a draft brief is reused with no Claude call. Creating the Google OAuth client id and the check in a browser are yours to do |
+| 4.10. Privacy for other users' data: personal details taken out at upload, masked traces, opt-in sharing | built and tested with fakes (105 tests): the patterns, the reviewed `remove` list, the preview, the masking client reaching the graph's threads, sharing, the replay script's listing and refusals; the page's dialog and checkbox tried in a browser. The check with real Claude (names and addresses found, a masked trace in LangSmith) is yours to run |
 | 5. AWS with Terraform (one EC2 server) | in progress. Step 1 (production mode) built and tested: docker-compose.prod.yml with Caddy, settings checked at start, Amazon SES, Cloudflare Turnstile, the visitor's IP through Caddy, memory measured and capped; tried on the laptop. Step 2 (Terraform) applied: the server runs and answers Session Manager; your AWS login is IAM Identity Center with MFA. Step 4 (deploys from GitHub Actions with OIDC) done: tests in the ARM image, push to GHCR, deploy through SSM Run Command; the app answers on the server's IP. Nightly database backups to S3 and `server.ps1 down / up` (destroy and rebuild without losing data) built; the backup and a restore tested on the server. Next: the domain, HTTPS and SES (step 3) |
-| 6. Streaming, live turn detection, personas and more | planned |
+| 6. Streaming, live turn detection, personas and more | in progress: live transcription built and tested (fake Deepgram server for the streaming client, the WebSocket route with a fake provider, the page's live text and its fallback in a browser with a test tone). The check with a real microphone and Deepgram key is yours to run |
 
 The details of each phase are in [plan.md](plan.md).

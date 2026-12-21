@@ -9,6 +9,7 @@
 - POST /sessions/{id}/end         ends the interview early: feedback on the answers given so far
 - POST /sessions/{id}/turn        voice: your recorded answer in, the next question as audio out
 - POST /sessions/{id}/speak       voice: the current question as audio (first question, replay)
+- PUT  /sessions/{id}/sharing     share (or not) this session's full traces with the developer
 
 Every route works only on your own sessions: `user` comes from current_user (app/auth/deps.py),
 and owned_session / owned_interview (app/auth/ownership.py) answer 404 for anyone else's. The
@@ -20,6 +21,11 @@ questions are planned, are refused when a budget is used up or the user's interv
 are done (app/costs/budget.py); an interview already running always finishes. Brief revisions
 per session, questions per session, recording size and spoken question length are capped, and
 each question's audio is saved (question_audio table), so a replay doesn't pay for speech again.
+
+Trace privacy (Phase 4.10, app/tracing.py): the graph, the voice turn and the spoken question run
+inside tracing.private_unless(...), next to usage.attribute: an admin's sessions, and sessions
+whose owner ticked "Share this session with the developer" (sessions.share_for_debugging), are
+traced in full in LangSmith; everyone else's traces show the steps, timings and errors, no text.
 
 Practice or interview (Phase 4.7): a new session is a practice while the account has one left
 (budget.session_kind), else an interview; sessions.kind remembers which. A practice has
@@ -67,6 +73,7 @@ from app.db.session import get_db
 from app.graph import prompts
 from app.graph.schemas import InterviewBrief
 from app.llm import LLMError
+from app import tracing
 from app.voice import SpeechError
 from app.voice.stt import get_stt
 from app.voice.tts import get_tts
@@ -127,6 +134,7 @@ def _view(graph, session: Session) -> dict:
         "session_id": str(session.id),
         "interview_id": str(session.interview_id),
         "kind": session.kind,  # practice | interview
+        "share_for_debugging": session.share_for_debugging,
         "status": status,
         "pending": pending,
         "q_index": values.get("q_index"),
@@ -149,8 +157,11 @@ def _view(graph, session: Session) -> dict:
 def _run(graph, session: Session, graph_input, db: DB) -> dict:
     """Run the graph to its next pause, then mirror results into our own tables."""
     interview = db.get(Interview, session.interview_id)
+    owner = db.get(User, interview.user_id)
     try:
-        with usage.attribute(interview.user_id, session.id):  # Claude and Voyage calls are this user's
+        # Claude and Voyage calls are this user's; their traces show text only if allowed (app/tracing.py)
+        with usage.attribute(interview.user_id, session.id), \
+                tracing.private_unless(tracing.may_show(owner, session)):
             graph.invoke(graph_input, _config(session))
     except LLMError as exc:
         raise HTTPException(502, f"Claude call failed: {exc}. POST /sessions/{session.id}/retry to try again.")
@@ -444,7 +455,8 @@ def voice_turn(
         raise HTTPException(422, "The recording is empty")
     if len(data) > limit:
         raise HTTPException(413, "The recording is too long. Keep each answer under 3 minutes.")
-    with usage.attribute(user.id, session.id):  # Deepgram and ElevenLabs calls are this user's
+    with usage.attribute(user.id, session.id), \
+            tracing.private_unless(tracing.may_show(user, session)):  # Deepgram and ElevenLabs calls are this user's
         return _voice_turn(graph, session, data, audio.content_type or "", db)
 
 
@@ -456,10 +468,28 @@ def speak_question(session_id: uuid.UUID, request: Request, db: DB = Depends(get
     session = owned_session(db, user, session_id)
     pending = _waiting_answer(graph, session)
     try:
-        with usage.attribute(user.id, session.id):
+        with usage.attribute(user.id, session.id), tracing.private_unless(tracing.may_show(user, session)):
             speech = _question_audio(db, session, pending["question"], _language(graph, session))
     except TooLongToSpeak as exc:
         raise HTTPException(422, str(exc))
     except SpeechError as exc:
         raise HTTPException(502, f"Text-to-speech failed: {exc}")
     return Response(content=speech["audio"], media_type=speech["mime_type"])
+
+
+class SharingIn(BaseModel):
+    share: bool = Field(description="True: this session's next traces show their content to the developer")
+
+
+@router.put("/sessions/{session_id}/sharing")
+def set_sharing(session_id: uuid.UUID, body: SharingIn, request: Request, db: DB = Depends(get_db),
+                user: User = Depends(current_user)) -> dict:
+    """Share (or stop sharing) this session's full traces with the developer, to help fix a problem.
+
+    Off by default: traces then show which steps ran, their timings and errors, but no text
+    (app/tracing.py). Turning it on does not reveal past turns; it applies from the next request.
+    """
+    session = owned_session(db, user, session_id)
+    session.share_for_debugging = body.share
+    db.commit()
+    return _view(request.app.state.graph, session)

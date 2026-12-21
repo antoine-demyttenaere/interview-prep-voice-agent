@@ -6,6 +6,7 @@ Postgres with pgvector. When the interviewer is about to ask a question, the que
 embedded too, and the closest chunks are fetched and added to the prompt.
 
 - parsers.py: reads PDF, DOCX, .eml emails and plain text into text.
+- redact.py: takes personal details (phone, email, address, name...) out of a text before it is stored.
 - chunking.py: cuts a text into overlapping chunks of a few paragraphs.
 - embeddings.py: the embedding interface + Voyage AI.
 - ingest.py: document -> chunks -> embeddings -> the chunks table.

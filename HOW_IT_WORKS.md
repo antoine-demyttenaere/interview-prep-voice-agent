@@ -84,6 +84,7 @@ app/
   main.py              The server's entry point: starts the checkpointer, mounts the routes, /health
   config.py            Settings read from .env (models, limits, budgets, database URL)
   llm.py               The only place that calls Claude: structured() and text_reply(); records each call's cost
+  tracing.py           Trace privacy: other users' LangSmith traces show steps and timings but no text, unless shared
   costs/               Cost control (Phase 4.5)
     pricing.py         Reads pricing.yaml: what a call used -> dollars
     usage.py           Writes one row per paid call to the usage table, for the right user and session
@@ -101,8 +102,8 @@ app/
     account.py         Deletes an account and everything it owns, checkpoints included
     routes.py          /auth/config, /auth/start, /auth/verify, /auth/password-login, /auth/google, /auth/logout, /auth/me
   api/
-    interviews.py      Interviews, and documents: paste, upload, list the CV, delete
-    sessions.py        Start a session, resume it with your reply, retry a failed step; list your latest sessions
+    interviews.py      Interviews, and documents: paste, upload, list the CV, delete; preview what personal details are taken out
+    sessions.py        Start a session, resume it with your reply, retry a failed step; list your latest sessions; share one for debugging
     usage.py           GET /usage: what's left (an admin: spend and budgets); POST /access-requests ("Request more"); grant_more
   graph/               The interviewer (LangGraph)
     state.py           What the graph remembers (the "state")
@@ -119,6 +120,7 @@ app/
     tts.py             Text-to-speech: the interface + ElevenLabs
   rag/                 Searching your documents (retrieval-augmented generation)
     parsers.py         PDF, Word, .eml and text files -> text (and HTML -> text)
+    redact.py          Takes personal details (phone, email, address, name...) out of a document before it is stored
     webpage.py         A link -> the page's readable text
     chunking.py        Text -> chunks of a few paragraphs
     embeddings.py      The embedding interface + Voyage AI
@@ -127,7 +129,7 @@ app/
   db/
     models.py          Tables as Python classes: Interview, Document, Chunk, QuestionBankItem, Session, User, LoginSession, EmailCode, AuthAttempt, AccessRequest, Usage, QuestionAudio
     session.py         Database connection, and get_db() for routes
-    migrations/        Alembic: env.py, the template, and versions/0001 to 0013
+    migrations/        Alembic: env.py, the template, and versions/0001 to 0014
 prompts/               Every text sent to Claude, one file per step, plus modes/ (the 4 interview types)
 rubrics/               Scoring criteria per interview type (YAML)
 question_bank/         Seeded questions for the technical backend and system design types (YAML)
@@ -137,6 +139,7 @@ scripts/
   create_user.py       Creates an account: your own admin account (offers to set its password)
   manage_users.py      Admin: list accounts, disable / enable, delete; requests and grant; admin passwords
   smoke_claude.py      Quick check that the key, models and tracing work
+  replay_session.py    Admin: re-runs one step of a shared session with full tracing, to debug it
   seed_question_bank.py  Loads question_bank/ into the database and embeds it (runs on every start)
   embed_documents.py   Embeds documents that have no chunks yet
   check-phase0.ps1     Phase 0 check in one command
@@ -271,6 +274,16 @@ Both send the same requests:
 - `POST /interviews` `{"company": "...", "role": "...", "mode": "behavioral", "language": "en"}` → [interviews.py](app/api/interviews.py) `create_interview` adds a row to the `interviews` table.
 - `POST /documents` (pasted text) or `POST /documents/upload` (a file) for the CV, with no `interview_id`. Your CV is stored once and shared by all your interviews (other users have their own).
 - The same for the job post and any emails or notes, with the interview's id.
+
+### Step 1a: personal details are taken out first
+
+A CV holds things an interview never needs: a phone number, an email address, a home address, a date of birth, the person's name. Friends and other users upload theirs, so these details are taken out **before** the document is stored ([redact.py](app/rag/redact.py)). Whatever is taken out is never stored, embedded, used in a brief or seen in a trace, so every later step is safer without having to think about it.
+
+1. **Finding them.** Regular expressions (patterns that describe a format) catch emails, phone numbers (9 to 15 digits starting like a phone: `+`, `0`, a bracket, or 3-3-3 groups, so `2019 - 2021` is left alone), IBANs and LinkedIn profile links. For a CV only, Haiku also reads it ([find_personal_details.md](prompts/find_personal_details.md)) and points at names, addresses, birth dates, ID numbers and other personal facts, which no pattern can find. Claude only **lists the exact strings**; the code does the replacing, so Claude never rewrites the CV and nothing else can be lost. Each part of a full name it finds is added too ("Anna Martin" also gives "Anna"). If the call fails, the patterns' list is still used and the page says names and addresses were not checked.
+2. **Reviewing them.** On the page, a new CV first goes to `POST /documents/redaction-preview`, which saves nothing. A dialog lists what was found, each item ticked ("taken out"), with the CV as it will be saved below; untick anything you want to keep.
+3. **Saving.** The reviewed list goes with the save as `remove` (`POST /documents` in JSON, `POST /documents/upload` as JSON text in a form field), and the server replaces exactly those strings with `[phone]`, `[name]`... (whole words only: removing "Ann" leaves "Annual" alone). Without `remove` (the CLI, the API docs), the server finds them itself; `remove: []` keeps everything.
+
+Which documents: a CV gets the full check; recruiter emails, notes and "other" documents lose their contact details (patterns only: the brief needs the interviewers' names); job posts and web pages are public and stay as they are.
 
 ### Step 1b: your documents become searchable
 
@@ -462,6 +475,7 @@ There are two kinds of tables in the same Postgres database:
 | --- | --- | --- |
 | `interviews`, `documents`, `sessions` | us ([models.py](app/db/models.py), created by Alembic migrations) | what you created: interviews (with their language), document texts, the list of sessions, approved briefs |
 | `users`, `login_sessions`, `email_codes`, `auth_attempts` | us (migrations 0005, 0008, 0010 and 0012, which gives admins an optional `password_hash`; 0006 adds `user_id` to interviews, documents and chunks; 0010 drops passwords and the old invites) | accounts (email, admin, disabled, when the email was verified), logins (the hash of each cookie's token, its expiry), login codes (HMAC, purpose, expiry, tries, used or not) and recent codes sent / wrong codes (for the limits; kept one day) |
+| `sessions.share_for_debugging` | us (migration 0014) | whether the owner shared this session's full traces with the developer (false by default) |
 | `access_requests` | us (migration 0011, which also adds `practice_quota` / `interview_quota` to `users` and `kind` to `sessions`) | each "Request more": who, their message, when, and what was granted |
 | `usage`, `question_audio` | us (migration 0009, which also adds `questions_started_at` and `brief_revisions` to `sessions`) | one row per paid API call (provider, model, what it used, its cost, user and session; kept when the account is deleted, without the link) and the spoken audio of each question, so replays are free |
 | `chunks`, `question_bank` | us (migration 0004) | the searchable pieces of your documents and the seeded questions, each with an embedding (`vector(1024)`) and an HNSW index for fast search |
@@ -553,7 +567,14 @@ A spoken turn is one trace named **voice_turn**, with `speech_to_text`, the grap
 
 When a question or score looks wrong, this is where you see why. You can copy the prompt into the LangSmith Playground, adjust it, then update the file in `prompts/`.
 
-Privacy: traces contain everything sent to Claude, including your documents and answers.
+**Privacy: whose traces show their text** ([tracing.py](app/tracing.py)). A trace has two parts: its structure (which node ran, in what order, how long it took, the model, tokens, errors, scores and yes/no decisions), which is what most debugging needs, and its content (prompts with the CV and the brief, answers, Claude's replies), which is personal. So:
+
+- an admin's own sessions are traced in full;
+- everyone else's are traced with every text replaced by `[hidden: N chars]`; numbers, true/false values and a few technical fields (`model`, `stop_reason`, `role`...) stay visible. So when a friend says "it froze on question 3", you still see which node failed, the error and how long Claude took;
+- a user can tick **Share this session with the developer** on the interview page (`PUT /sessions/{id}/sharing`, `sessions.share_for_debugging`): from then on that session is traced in full. Earlier turns stay masked;
+- for those earlier turns, `scripts/replay_session.py SESSION_ID` lists the saved steps of a shared session (the checkpoints hold the full state after each node), and `--step N` re-runs that node's function on that state, outside the graph (the user's session is not changed), with full tracing. It refuses a session that wasn't shared, unless it is yours.
+
+How it works: LangSmith sends traces through a **Client**. The routes wrap their work in `tracing.private_unless(tracing.may_show(user, session))`, which, when the text must be hidden, makes a second Client, built with `hide_inputs` / `hide_outputs` functions (`mask()`), the current one with `langsmith.tracing_context(client=...)`. LangGraph's tracer and the Anthropic wrapper both take their client from that context, and it is a ContextVar, so it reaches the graph's threads. Scripts, evals and LangGraph Studio keep the normal client and full traces. Evaluations are unaffected: they run on your own cases.
 
 ---
 
@@ -624,6 +645,7 @@ The first evaluation covers **answer scoring + follow-ups** (the `evaluate_answe
 | continue a session | `python scripts/interview_cli.py resume SESSION_ID` |
 | try the API by hand | open http://localhost:8000/docs |
 | run the tests | `docker compose exec api pytest -q` |
+| debug a session a user shared (list its steps, then re-run one with full tracing; `--step` is a real Claude call) | `docker compose exec api python scripts/replay_session.py SESSION_ID` (then `--step N`) |
 | check Claude and LangSmith | `docker compose exec api python scripts/smoke_claude.py` |
 | open a database shell | `docker compose exec db psql -U app -d interview` |
 | after editing requirements.txt | `docker compose up -d --build` |
@@ -828,6 +850,7 @@ Postgres is on port **5433** on your machine, not the usual 5432. The database n
 | 4.7. Open sign-up by email code, 1 practice with your own documents, 2 interviews, "Request more" (replaces invite codes and passwords) | built and tested: log in and sign up with an emailed code (no passwords or invites), delete-my-account by code, CLI code login; the practice (3 questions, Haiku feedback), quotas of 1 practice and 2 interviews, "Request more" and grant, the practice budget. Sending real emails (Amazon SES) comes with Phase 5. The final check (a new person signs up and uses everything) is yours to run |
 | 4.8. Admin login with a password; no per-user limits for admins | built and tested: set-password / clear-password, "Admin? Log in with a password", CLI with INTERVIEW_PASSWORD; admins skip the daily and revision limits, budgets and size limits still apply. Setting your own password and the check are yours to do |
 | 4.9. Login and header polish: one email field that asks admins for their password, Continue with Google, the Practiss logo, what's left in the header, instant return to a brief | built and tested: admin detection on "Continue", `POST /auth/google` (migration 0013), the logo (top left, back to a new interview) and app icon, the header shows users what's left and no money, a draft brief is reused with no Claude call. Creating the Google OAuth client id and the check in a browser are yours to do |
+| 4.10. Privacy for other users' data: personal details taken out at upload, masked traces, opt-in sharing | built and tested with fakes (105 tests): the patterns, the reviewed `remove` list, the preview, the masking client reaching the graph's threads, sharing, the replay script's listing and refusals; the page's dialog and checkbox tried in a browser. The check with real Claude (names and addresses found, a masked trace in LangSmith) is yours to run |
 | 5. AWS with Terraform (one EC2 server) | in progress. Step 1 (production mode) built and tested: docker-compose.prod.yml with Caddy, settings checked at start, Amazon SES, Cloudflare Turnstile, the visitor's IP through Caddy, memory measured and capped; tried on the laptop. Step 2 (Terraform) applied: the server runs and answers Session Manager; your AWS login is IAM Identity Center with MFA. Step 4 (deploys from GitHub Actions with OIDC) done: tests in the ARM image, push to GHCR, deploy through SSM Run Command; the app answers on the server's IP. Nightly database backups to S3 and `server.ps1 down / up` (destroy and rebuild without losing data) built; the backup and a restore tested on the server. Next: the domain, HTTPS and SES (step 3) |
 | 6. Streaming, live turn detection, personas and more | planned |
 

@@ -72,7 +72,7 @@ Each practice session belongs to an **Interview**: company, role, date, intervie
 3. **Approval:** the graph pauses with `interrupt()` so I can read, edit or approve the brief before the interview starts.
 4. **During the interview:** the approved brief is always in the system prompt (short, prompt-cached). Each question also triggers a pgvector search for specific details. The retrieved chunks appear in the LangSmith trace.
 
-**Privacy:** recruiter emails contain personal data, and LangSmith traces contain whatever is sent. Keep the MVP local, and mask inputs and outputs in LangSmith for the ingestion steps if needed. Once other people have accounts (Phase 4.6), their CVs and emails would land in my LangSmith traces too, so their inputs are hidden or they are told at registration (open question below).
+**Privacy:** recruiter emails contain personal data, and LangSmith traces contain whatever is sent. Keep the MVP local, and mask inputs and outputs in LangSmith for the ingestion steps if needed. Once other people have accounts (Phase 4.6), their CVs and emails would land in my LangSmith traces too, so their inputs are hidden or they are told at registration. Answered by Phase 4.10: personal details are taken out at upload, and other users' traces are masked unless they share a session.
 
 ## Interviewer graph
 
@@ -312,6 +312,20 @@ Decided 2026-11-24, after using the page.
 - [x] Tests; HOW_IT_WORKS.md, README and CLAUDE.md updated.
 
 **Check:** I log in as admin and get the password field; a new email gets a code; Continue with Google signs up a new account; the header shows what's left; going back from a brief with nothing changed is instant; the logo works in light and dark and leads back to a new interview.
+
+### Phase 4.10: Privacy for other users' data
+
+Decided 2026-12-21: friends and family will try the app with their own CV. Interview practice needs their experience, not their contact details, and I should not read their CVs and answers in my traces by accident, while keeping what I need to debug.
+
+- [x] **Personal details taken out at upload** (`app/rag/redact.py`): patterns for emails, phones, IBANs and LinkedIn links in every private document (CV, recruiter email, notes, other); for a CV, Haiku points at names, addresses, birth dates, ID numbers and other personal facts (`prompts/find_personal_details.md`), listing exact strings only, so the code does the replacing. Job posts and web pages are left alone; recruiter emails keep the names (the brief needs the interviewers).
+- [x] **Reviewed before saving:** `POST /documents/redaction-preview`; on the page, a dialog lists what was found, each item ticked, with the CV as it will be saved; the reviewed list is sent as `remove`. Without `remove` the server finds the details itself.
+- [x] **Masked traces for other users** (`app/tracing.py`): a second LangSmith client with `hide_inputs` / `hide_outputs`, set per request with `tracing_context(client=...)`; text becomes `[hidden: N chars]`, the structure, timings, tokens, errors, scores and decisions stay. Admins' own sessions are traced in full.
+- [x] **Opt-in sharing:** "Share this session with the developer" (`PUT /sessions/{id}/sharing`, `sessions.share_for_debugging`, migration 0014); `scripts/replay_session.py` re-runs a step of a shared session from its checkpoint with full tracing.
+- [x] Tests (`tests/test_privacy.py`); HOW_IT_WORKS.md, README and CLAUDE.md updated.
+
+**Check:** with a real key, a friend's CV loses its name, phone and address in the dialog and in the database; their session's trace shows the steps with hidden text; after they tick "Share", the next turn is traced in full; `replay_session.py --step N` re-runs an earlier step.
+
+**Later:** encrypt documents and checkpoints at rest (LangGraph's `EncryptedSerializer`); delete documents some time after the last session; take personal details out of spoken answers too; send `mip_opt_out=true` to Deepgram.
 
 ### Phase 5: AWS with Terraform (one EC2 server)
 

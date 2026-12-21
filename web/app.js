@@ -18,6 +18,13 @@ How it works:
   or pasted) replaces the stored one when "Replace my stored CV" is ticked: the old ones are
   deleted after the new one is saved. Files go to POST /documents/upload, pasted text to
   POST /documents.
+- Personal details: before a new CV is saved, POST /documents/redaction-preview lists what an
+  interview doesn't need (phone, email, address, name...). reviewCv() shows the list in a dialog,
+  ticked = taken out, with the CV as it will be saved; the reviewed list goes with the save as
+  `remove`, so the server takes out exactly those (app/rag/redact.py).
+- "Share this session with the developer" (interview panel, off by default, hidden for an
+  admin): PUT /sessions/{id}/sharing. While it is off, the developer's traces of the session
+  show which steps ran but no text (app/tracing.py).
 - Recording uses the browser's MediaRecorder: click the button (or press Space) to start, and
   again to stop and send the audio to POST /sessions/{id}/turn (it also stops by itself after
   MAX_RECORDING_SECONDS, 3 minutes by default, read from GET /usage). The reply holds what was heard, the next question, its audio (base64) and how
@@ -68,6 +75,7 @@ const state = {
   autoStop: null,
   audio: null,      // the interviewer audio currently playing
   storedCv: [],     // [{id, source, chars, chunks}] from GET /documents/cv
+  isAdmin: false,   // an admin's sessions are always traced in full: no "Share" checkbox
 };
 
 // ---------- small helpers ----------
@@ -206,6 +214,8 @@ function render(view) {
   $("session-label").textContent = `${view.kind === "practice" ? "Practice" : "Session"} ${view.session_id.slice(0, 8)}`;
   $("leave").hidden = false;
   document.documentElement.lang = view.language || "en";
+  $("share-toggle").checked = Boolean(view.share_for_debugging);
+  $("share-row").hidden = state.isAdmin;
 
   if (view.status === "done") return renderFeedback(view);
   if (view.status === "stopped") return renderStopped(view);
@@ -669,7 +679,7 @@ goStep(0, false);
 
 // ---------- setup: write my brief ----------
 
-$("setup-form").addEventListener("submit", (e) => {
+$("setup-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (wizard.step < wizard.count - 1) return nextStep();
   if (!stepOneValid()) return;
@@ -712,6 +722,12 @@ $("setup-form").addEventListener("submit", (e) => {
     return showError("Add at least one thing to read: the job post, a link, notes, a file or your CV.");
   }
 
+  // A new CV is checked for personal details first; you choose what is taken out.
+  const removeFromCvFile = hasCvFile ? await reviewCv({ file: cvFile }) : [];
+  if (!removeFromCvFile) return; // Cancel: nothing is saved
+  const removeFromCv = cv ? await reviewCv({ text: cv }) : [];
+  if (!removeFromCv) return;
+
   run("Reading everything and preparing your interview brief (about 30 s)...", async () => {
     const fields = { company: f.get("company"), role: f.get("role"), mode: f.get("mode"), language: f.get("language") };
     const editing = state.editing;
@@ -734,8 +750,8 @@ $("setup-form").addEventListener("submit", (e) => {
     // A new CV, then (if asked) remove the old ones, so only the new one is used.
     const oldCvIds = state.storedCv.map((d) => d.id);
     let newCv = false;
-    if (hasCvFile) { await upload(cvFile, { doc_type: "cv" }); newCv = true; }
-    if (cv) { await api("POST", "/documents", { doc_type: "cv", source: "pasted CV", text: cv }); newCv = true; }
+    if (hasCvFile) { await upload(cvFile, { doc_type: "cv", remove: JSON.stringify(removeFromCvFile) }); newCv = true; }
+    if (cv) { await api("POST", "/documents", { doc_type: "cv", source: "pasted CV", text: cv, remove: removeFromCv }); newCv = true; }
     if (newCv && replaceCv) for (const id of oldCvIds) await api("DELETE", `/documents/${id}`);
 
     // Pasted job post and notes. When editing, an unchanged text is kept as it is (no need to
@@ -770,6 +786,80 @@ $("setup-form").addEventListener("submit", (e) => {
     if (failed.length) showError(`Some links could not be read: ${failed.join(" · ")}`);
   });
 });
+
+// ---------- setup: check a new CV for personal details ----------
+
+// Asks the server what to take out of this CV ({file} or {text}), then lets you review it.
+// Returns the list to remove ([] when nothing was found), or null if you cancel or it fails.
+async function reviewCv(source) {
+  const form = new FormData();
+  if (source.file) form.append("file", source.file);
+  else form.append("text", source.text);
+  form.append("doc_type", "cv");
+  showError("");
+  busy("Checking your CV for personal details...");
+  let preview;
+  try {
+    preview = await api("POST", "/documents/redaction-preview", form, true);
+  } catch (err) {
+    if (!err.loggedOut) showError(err.message);
+    return null;
+  } finally {
+    busy("");
+  }
+  if (!preview.found.length && !preview.warning) return [];
+  return reviewDialog(preview);
+}
+
+const KIND_LABELS = {
+  name: "Name", address: "Address", birth_date: "Birth", id_number: "ID number",
+  personal: "Personal", phone: "Phone", email: "Email", link: "Profile link",
+};
+
+// The same replacement as the server's (whole words only, longest first), for the live preview.
+function withoutDetails(text, items) {
+  for (const item of [...items].sort((a, b) => b.text.length - a.text.length)) {
+    const escaped = item.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    text = text.replace(new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "gu"), `[${item.kind}]`);
+  }
+  return text;
+}
+
+// The dialog: one ticked row per detail found; unticking keeps it. Resolves with the ticked
+// items when you press "Save my CV", or null on Cancel / Escape.
+function reviewDialog(preview) {
+  return new Promise((resolve) => {
+    const dialog = $("cv-review-dialog");
+    let answer = null;
+    const boxes = preview.found.map((item) => {
+      const box = el("input", { type: "checkbox" });
+      box.checked = true;
+      box.addEventListener("change", update);
+      return { item, box };
+    });
+    $("cv-review-items").replaceChildren(...boxes.map(({ item, box }) =>
+      el("li", {}, el("label", { class: "check" }, box,
+        el("span", { class: "kind-tag" }, KIND_LABELS[item.kind] || item.kind),
+        el("span", { class: "found-text" }, item.text)))));
+    if (!boxes.length) $("cv-review-items").append(el("li", { class: "muted" }, "Nothing found automatically."));
+    $("cv-review-warning").textContent = preview.warning || "";
+    $("cv-review-warning").hidden = !preview.warning;
+
+    const chosen = () => boxes.filter(({ box }) => box.checked).map(({ item }) => item);
+    // The CV as it will be saved: each removed part becomes an indigo [kind] chip.
+    function update() {
+      const kinds = Object.keys(KIND_LABELS).join("|");
+      const parts = withoutDetails(preview.text, chosen()).split(new RegExp(`(\\[(?:${kinds})\\])`));
+      $("cv-review-text").replaceChildren(...parts.map((part, i) => (i % 2 ? el("mark", {}, part) : part)));
+    }
+    update();
+
+    $("cv-review-save").onclick = () => { answer = chosen(); dialog.close(); };
+    $("cv-review-cancel").onclick = () => dialog.close();
+    dialog.addEventListener("close", () => resolve(answer), { once: true });
+    dialog.showModal();
+  });
+}
 
 // Open one of your sessions (from the account menu's list) where it stands.
 function openSession(id) {
@@ -1140,6 +1230,7 @@ $("voice-toggle").checked = state.voiceOn;
 // (user = {email, is_admin}), nothing otherwise. Your email shows only inside the account menu.
 function setAccount(user) {
   const email = user ? user.email : "";
+  state.isAdmin = Boolean(user && user.is_admin);
   $("menu-email").textContent = email;
   $("avatar").textContent = email.charAt(0);
   $("menu-avatar").textContent = email.charAt(0);
@@ -1210,6 +1301,18 @@ $("open-account-dialog").addEventListener("click", () => {
   $("account-dialog").showModal();
 });
 $("close-account-dialog").addEventListener("click", () => $("account-dialog").close());
+
+// "Share this session with the developer": saved at once; the box goes back if it fails.
+$("share-toggle").addEventListener("change", async (e) => {
+  const share = e.target.checked;
+  try {
+    const view = await api("PUT", `/sessions/${state.sessionId}/sharing`, { share });
+    state.view = { ...state.view, share_for_debugging: view.share_for_debugging };
+  } catch (err) {
+    e.target.checked = !share;
+    if (!err.loggedOut) showError(err.message);
+  }
+});
 $("account-dialog").addEventListener("close", () => showError("")); // Cancel or Escape: start clean next time
 
 // The login panel holds three forms: "login" (your email), "code" (the code it received) and

@@ -15,7 +15,9 @@ style.css the look. There are five panels, and app.js shows one at a time:
                  your CV, then "Prepare my interview brief". Each step is two cards with an icon
                  tile; files go in a drop zone (the invisible file input covers it); Questions
                  has − / + buttons.
-                 "Your CV" shows the stored CV with a Delete button.
+                 "Your CV" shows the stored CV with a Delete button. A new CV is checked first:
+                 a dialog lists the personal details taken out (phone, address, name...), each
+                 can be kept by unticking it, and shows the CV as it will be saved.
                  Above the form, a note says when the next session is your practice (3 questions),
                  or, once nothing is left, offers "Request more" (POST /access-requests)
   2. brief     - the Interview Brief as six cards shown one at a time (round arrows, or the
@@ -23,7 +25,8 @@ style.css the look. There are five panels, and app.js shows one at a time:
                  to change?" box is always open; or go back to the documents
   3. interview - the conversation on the left, the controls on the right (stacked on a phone):
                  click "Start answering" (or press Space), again to send; or switch Voice off and
-                 type; "End interview and get feedback" stops early
+                 type; "End interview and get feedback" stops early; "Share this session with
+                 the developer" (off by default) lets the developer see its text to fix a problem
   4. feedback  - an overview (score, summary, top fixes) and clickable details per criterion
                  and per question
 The Practiss logo (top left, images in web/brand/: one for light mode, one for dark) and "New
@@ -297,7 +300,7 @@ No build step and no framework: edit a file, reload the page.
             <section class="form-card card-sun">
               <div class="card-head">
                 <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M12 11v6M9 14h6"/></svg></span>
-                <div><h3>Add a new CV</h3><p class="hint">Upload the file, or paste its text.</p></div>
+                <div><h3>Add a new CV</h3><p class="hint">Upload the file, or paste its text. Before it's saved, we take out what an interview doesn't need (phone, address, name...) and show you the result.</p></div>
               </div>
               <span class="dropzone">
                 <input type="file" name="cv_file" id="cv-file-input" accept=".pdf,.docx,.txt,.md" aria-label="Upload a CV file (PDF, Word or text)">
@@ -343,6 +346,27 @@ No build step and no framework: edit a file, reload the page.
           <button type="submit" class="btn btn-danger">Delete my account</button>
         </div>
       </form>
+    </dialog>
+
+    <!-- Check your CV (opened when a new CV is about to be saved): the personal details found,
+         each ticked = taken out; untick one to keep it. The CV below shows the result live. -->
+    <dialog id="cv-review-dialog" class="account-dialog review-dialog">
+      <div class="account-form">
+        <div class="card-head">
+          <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg></span>
+          <div><h3>Check your CV before it's saved</h3><p class="hint">An interview doesn't need these details, so we take them out: they won't be stored or used in your interviews. Untick anything you want to keep.</p></div>
+        </div>
+        <p id="cv-review-warning" class="note-warn" hidden></p>
+        <ul id="cv-review-items" class="review-items"></ul>
+        <details class="review-preview">
+          <summary>Your CV as it will be saved</summary>
+          <div id="cv-review-text" class="cv-preview"></div>
+        </details>
+        <div class="dialog-actions">
+          <button id="cv-review-cancel" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="cv-review-save" type="button" class="btn btn-primary">Save my CV</button>
+        </div>
+      </div>
     </dialog>
 
     <!-- 2. Brief review -->
@@ -419,6 +443,13 @@ No build step and no framework: edit a file, reload the page.
             <span class="muted small">Stop and go back to:</span>
             <button id="interview-to-brief" type="button" class="btn btn-ghost btn-small">‹ The brief</button>
             <button id="interview-to-setup" type="button" class="btn btn-ghost btn-small">‹ The setup</button>
+          </div>
+
+          <!-- Off by default: traces of this session show which steps ran, not what was said.
+               Hidden for an admin, whose sessions are always traced in full. -->
+          <div id="share-row" class="share-row">
+            <label class="check"><input type="checkbox" id="share-toggle"> Share this session with the developer</label>
+            <span class="hint">Only if something goes wrong: lets the developer see what was said in this session, from now on, to fix it.</span>
           </div>
 
           <p id="timings" class="muted small"></p>
